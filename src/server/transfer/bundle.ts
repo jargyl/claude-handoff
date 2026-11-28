@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Unzip, UnzipInflate, Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'fflate';
+import { Zip, ZipDeflate, ZipPassThrough, strToU8, unzipSync } from 'fflate';
 import type { BundleManifest, BundleSession, DeviceInfo } from '../../shared/types.js';
 import { listMemoryFiles, listSessionSideFiles, type ClaudeLayout } from '../claude/locate.js';
 import type { SessionIndex } from '../claude/sessionIndex.js';
@@ -216,26 +216,13 @@ export function safeEntryName(name: string): string | null {
  * that makes the layout line up.
  */
 export async function extractZip(data: Uint8Array, dest: string): Promise<string[]> {
-  const files = new Map<string, Uint8Array[]>();
-  const done: Array<{ name: string; data: Buffer }> = [];
-  const uz = new Unzip((file) => {
-    const chunks: Uint8Array[] = [];
-    files.set(file.name, chunks);
-    file.ondata = (err, chunk, final) => {
-      if (err) throw err;
-      chunks.push(chunk);
-      if (final) done.push({ name: file.name, data: Buffer.concat(chunks) });
-    };
-    file.start();
-  });
-  uz.register(UnzipInflate);
-  const CHUNK = 1 << 20;
-  for (let i = 0; i < data.length; i += CHUNK) {
-    uz.push(data.subarray(i, Math.min(i + CHUNK, data.length)), i + CHUNK >= data.length);
-    if (i % (8 * CHUNK) === 0) await yieldLoop();
-  }
+  // Read sizes from the central directory. fflate's streaming Unzip finds the end of a
+  // data-descriptor entry by scanning for a signature, which random bytes in big bundles
+  // can contain: it then cuts the entry short ("unexpected EOF").
+  const entries: string[] = [];
+  unzipSync(data, { filter: (f) => (entries.push(f.name), false) });
   // Detect a wrapper folder: every entry shares one first segment and stripping it exposes projects/.
-  const names = done.map((d) => d.name.replace(/\\/g, '/')).filter((n) => !n.endsWith('/'));
+  const names = entries.map((n) => n.replace(/\\/g, '/')).filter((n) => !n.endsWith('/'));
   let strip = '';
   const firsts = new Set(names.map((n) => n.split('/')[0]));
   if (firsts.size === 1 && !names.some((n) => n.startsWith('projects/'))) {
@@ -243,15 +230,18 @@ export async function extractZip(data: Uint8Array, dest: string): Promise<string
     if (names.some((n) => n.startsWith(`${first}/projects/`))) strip = `${first}/`;
   }
   const written: string[] = [];
-  for (const d of done) {
-    let n = d.name.replace(/\\/g, '/');
+  for (const entry of entries) {
+    let n = entry.replace(/\\/g, '/');
     if (strip && n.startsWith(strip)) n = n.slice(strip.length);
     const safe = safeEntryName(n);
     if (!safe) continue;
+    const out = unzipSync(data, { filter: (f) => f.name === entry })[entry];
+    if (!out) continue;
     const target = path.join(dest, ...safe.split('/'));
     await fsp.mkdir(path.dirname(target), { recursive: true });
-    await fsp.writeFile(target, d.data);
+    await fsp.writeFile(target, out);
     written.push(safe);
+    await yieldLoop();
   }
   return written;
 }
